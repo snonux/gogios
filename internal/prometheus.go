@@ -1,12 +1,14 @@
 package internal
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -88,8 +90,12 @@ func markPrometheusReachable(state state, now int64) {
 	})
 }
 
-// mergeFiringAlerts turns every firing alert into a check and returns the
-// set of check names that are firing. The Watchdog is inverted: firing is OK,
+// mergeFiringAlerts turns the firing alerts into checks and returns the set of
+// check names that are firing. Alerts of the same name (e.g. of several
+// instances, or with a warning and a critical threshold) share a check. They
+// are grouped first, so that each check is updated only once: with an update
+// per alert, the last one set the status, and a critical alert listed before a
+// warning was lost. The Watchdog is inverted and never grouped: firing is OK,
 // absent is CRITICAL (Alertmanager's pipeline is broken).
 func mergeFiringAlerts(state state, alerts []prometheusAlert, now int64) map[string]bool {
 	firingAlerts := map[string]bool{prometheusWatchdogCheck: true}
@@ -100,6 +106,7 @@ func mergeFiringAlerts(state state, alerts []prometheusAlert, now int64) map[str
 		status: nagiosCritical,
 	}
 
+	groups := make(map[string][]prometheusAlert)
 	for _, alert := range alerts {
 		if alert.State != "firing" {
 			continue
@@ -110,7 +117,10 @@ func mergeFiringAlerts(state state, alerts []prometheusAlert, now int64) map[str
 			watchdog.status = nagiosOk
 			continue
 		}
-		cs := alertCheckResult(alert, now)
+		groups[alertname] = append(groups[alertname], alert)
+	}
+	for _, group := range groups {
+		cs := alertGroupResult(group, now)
 		firingAlerts[cs.name] = true
 		state.update(cs)
 	}
@@ -119,29 +129,67 @@ func mergeFiringAlerts(state state, alerts []prometheusAlert, now int64) map[str
 	return firingAlerts
 }
 
-// alertCheckResult maps one firing, non-Watchdog alert to a check result:
-// severity "critical" is CRITICAL, anything else WARNING.
+// Limits of the output of several alerts that share a check.
+const (
+	maxAlertSummaries    = 5
+	maxAlertSummaryRunes = 200
+)
+
+// alertGroupResult maps the firing alerts of one name to the result of their
+// check. A single alert is mapped by alertCheckResult. Several have the status
+// and severity of the worst one, and the output lists their number and up to
+// maxAlertSummaries summaries (cut to maxAlertSummaryRunes). The alerts are
+// sorted, the worst first, so the result does not depend on their order.
+func alertGroupResult(group []prometheusAlert, now int64) checkResult {
+	slices.SortFunc(group, func(a, b prometheusAlert) int {
+		return cmp.Or(
+			cmp.Compare(b.status(), a.status()),
+			cmp.Compare(a.Labels["severity"], b.Labels["severity"]),
+			cmp.Compare(a.description(), b.description()),
+		)
+	})
+	worst := alertCheckResult(group[0], now)
+	if len(group) == 1 {
+		return worst
+	}
+
+	var summaries []string
+	for _, alert := range group[:min(len(group), maxAlertSummaries)] {
+		description := []rune(alert.description())
+		if len(description) > maxAlertSummaryRunes {
+			description = append(description[:maxAlertSummaryRunes], []rune("...")...)
+		}
+		summaries = append(summaries, fmt.Sprintf("[%s] %s", alert.Labels["severity"], string(description)))
+	}
+	if more := len(group) - maxAlertSummaries; more > 0 {
+		summaries = append(summaries, fmt.Sprintf("and %d more", more))
+	}
+	worst.output = fmt.Sprintf("%s [%s]: %d firing: %s",
+		group[0].Labels["alertname"], group[0].Labels["severity"], len(group), strings.Join(summaries, "; "))
+	return worst
+}
+
+// status is CRITICAL for severity "critical" and WARNING for anything else.
+func (alert prometheusAlert) status() nagiosCode {
+	if alert.Labels["severity"] == "critical" {
+		return nagiosCritical
+	}
+	return nagiosWarning
+}
+
+// description returns the alert's summary annotation, or else its description.
+func (alert prometheusAlert) description() string {
+	return cmp.Or(alert.Annotations["summary"], alert.Annotations["description"], "no description")
+}
+
+// alertCheckResult maps one firing, non-Watchdog alert to a check result.
 func alertCheckResult(alert prometheusAlert, now int64) checkResult {
 	alertname := alert.Labels["alertname"]
-	severity := alert.Labels["severity"]
-	description := alert.Annotations["summary"]
-	if description == "" {
-		description = alert.Annotations["description"]
-	}
-	if description == "" {
-		description = "no description"
-	}
-
-	status := nagiosWarning
-	if severity == "critical" {
-		status = nagiosCritical
-	}
-
 	return checkResult{
 		name:   prometheusPrefix + alertname,
-		output: fmt.Sprintf("%s [%s]: %s", alertname, severity, description),
+		output: fmt.Sprintf("%s [%s]: %s", alertname, alert.Labels["severity"], alert.description()),
 		epoch:  now,
-		status: status,
+		status: alert.status(),
 	}
 }
 

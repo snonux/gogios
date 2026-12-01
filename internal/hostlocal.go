@@ -164,7 +164,10 @@ func unknownPeerLocal(cs checkState, why string) checkState {
 // active peer notifies for the rest). A passive node also still mails the
 // transitions it recorded while it was active (see splitPending).
 func (s state) ownedBy(hostname string, passive bool) state {
-	owned := state{stateFile: s.stateFile, staleEpoch: s.staleEpoch, checks: make(map[string]checkState)}
+	owned := state{
+		stateFile: s.stateFile, staleEpoch: s.staleEpoch,
+		checks: make(map[string]checkState), previous: s.previous,
+	}
 	for name, cs := range s.checks {
 		own := cs.Host == "" || cs.Host == hostname
 		if passive {

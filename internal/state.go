@@ -28,6 +28,10 @@ type checkState struct {
 	// previous run's Hidden, so leaving a hidden status is not news.
 	Hidden     bool `json:"Hidden,omitempty"`
 	PrevHidden bool `json:"PrevHidden,omitempty"`
+
+	// merged is set if the check was merged from a federated instance in
+	// this run (see provenChange).
+	merged bool
 }
 
 func (cs checkState) federated() bool {
@@ -143,6 +147,7 @@ func (s state) merge(other state) error {
 			return fmt.Errorf("can't merge state due to duplicate check name '%s'", name)
 		}
 		cs.Output = sanitizeOutput(cs.Output)
+		cs.merged = true
 		s.checks[name] = cs
 	}
 	return nil

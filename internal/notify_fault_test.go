@@ -194,6 +194,26 @@ func TestFailedSaveRespectsMuteAndOwnership(t *testing.T) {
 	}
 }
 
+// While state.json cannot be saved, a lasting CRITICAL of this node's own check
+// shows the same change with a new epoch in every run. Only a report from a
+// federated instance makes that a new one, so it is mailed once.
+func TestStaleStateMailsOnce(t *testing.T) {
+	n := newTestNode(t, map[string]check{"Check A": {}})
+	stale, err := os.ReadFile(n.path("state.json"))
+	n.must(err)
+	n.age(pastWindow)
+	n.set("Check A", nagiosCritical)
+	n.run()
+	n.wantOneMail("failed", change("Check A", nagiosOk, nagiosCritical))
+	for range 2 {
+		n.must(os.WriteFile(n.path("state.json"), stale, 0o644))
+		nextSecond()
+		n.age(pastWindow)
+		n.run()
+		n.wantMails("lasting", 0)
+	}
+}
+
 // An unreadable notify_state.json is left alone and reported once, not in
 // every run. Transitions are kept in the substitute meanwhile, even if their
 // mail fails and the check recovers. Once the file can be read again, its own
@@ -269,10 +289,8 @@ func TestLastingUnreadableNotifyState(t *testing.T) {
 	n.age(pastWindow)
 	n.run()
 	mail := n.wantOneMail("after the window", change("Check A", nagiosOk, nagiosCritical), change("Check A", nagiosCritical, nagiosOk))
-	// The report itself always shows such an alert as changed.
-	pending, _, _ := strings.Cut(mail, "This is the recent Gogios report!")
-	if strings.Contains(pending, "Prometheus: Disk") {
-		t.Errorf("the lasting alert is pending again:\n%s", mail)
+	if strings.Contains(mail, "->CRITICAL: Prometheus: Disk") {
+		t.Errorf("the lasting alert is mailed again:\n%s", mail)
 	}
 	n.wantNoRepeat()
 }

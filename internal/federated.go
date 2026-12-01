@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// federatedEndpointPrefix starts the name of the check of every endpoint.
+const federatedEndpointPrefix = "Federated endpoint "
+
 // federationDown reports whether a federated endpoint could not be merged in
 // this run. Checks missing from s may be those of its instance then.
 func (s state) federationDown() bool {
@@ -31,7 +34,7 @@ func mergeFederated(ctx context.Context, state state, conf config) state {
 	for _, endpoint := range conf.Federated {
 		log.Println("Querying federated endpoint", endpoint)
 		cs := checkResult{
-			name:  fmt.Sprintf("Federated endpoint %s", endpoint),
+			name:  federatedEndpointPrefix + endpoint,
 			epoch: time.Now().Unix(),
 			federatedFrom: func() string {
 				// Extract the hostname from the endpoint

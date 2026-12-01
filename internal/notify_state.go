@@ -20,6 +20,12 @@ type transition struct {
 	Epoch int64
 }
 
+// lastChange returns the latest change of the check. It only means something
+// when cs.changed().
+func (cs checkState) lastChange() transition {
+	return transition{From: cs.PrevStatus, To: cs.Status, Epoch: cs.Epoch}
+}
+
 // pendingChange is a transition into or out of CRITICAL that no mail has
 // reported yet.
 type pendingChange struct {
@@ -29,12 +35,17 @@ type pendingChange struct {
 
 // handledStatus is the status of a check at the end of the last run that
 // handled it. Hidden is set if the status began while a mute hid it, like
-// checkState.Hidden. That one is not enough here: it follows the changes
-// within a run, and so loses the mute of an alert that fires with two
-// severities (see next).
+// checkState.Hidden. That one is not enough here: markHidden takes a change
+// that is shown again for a new one. An alert shows its last change in every
+// run while the Prometheus API is unreachable. If a mute starts or ends
+// meanwhile, checkState.Hidden changes with it, although the status does not.
+//
+// Change is the last change that a federated instance reported for the check
+// (see steps).
 type handledStatus struct {
 	Status nagiosCode
-	Hidden bool `json:"Hidden,omitempty"`
+	Hidden bool       `json:"Hidden,omitempty"`
+	Change transition `json:"Change,omitzero"`
 }
 
 // notifyState tracks the last notification timestamp, the check states at that time and
@@ -52,9 +63,10 @@ type notifyState struct {
 	Pending map[string][]pendingChange `json:"Pending,omitempty"`
 	// Handled is what the next run compares the checks with to find
 	// transitions. It is saved together with Pending, so a transition is
-	// either in Pending or found again. checkState.PrevStatus cannot tell:
-	// it also differs for a change within a run, and in every run for
-	// a check that newState drops or a federated instance that stopped.
+	// either in Pending or found again. checkState.PrevStatus alone cannot
+	// tell: it also differs in every run for a check that newState drops,
+	// for an alert while the Prometheus API is unreachable and for a
+	// federated instance that stopped.
 	Handled map[string]handledStatus `json:"Handled"`
 
 	found bool // the state was loaded from an existing file
@@ -119,7 +131,7 @@ func (prev handledStatus) next(name string, cs checkState, conf config) (next ha
 	if cs.Status == prev.Status {
 		return prev, false
 	}
-	next.Status = cs.Status
+	next.Status, next.Change = cs.Status, prev.Change
 	next.Hidden = cs.Hidden || (cs.Status != nagiosOk && isCheckSuppressed(name, conf))
 	if cs.Status == nagiosCritical {
 		return next, !next.Hidden
@@ -127,11 +139,65 @@ func (prev handledStatus) next(name string, cs checkState, conf config) (next ha
 	return next, prev.Status == nagiosCritical && !prev.Hidden && !next.Hidden
 }
 
+// provenChange returns the last change of the check name, if it was merged
+// from a federated instance whose report proves it. PrevStatus is the status
+// in the check's previous run, and the epoch is the time of its last run. So
+// while a check lasts, the next run reports no change, and the same change
+// with another epoch means that the check has changed back in between. (A
+// check that did not run again, or an instance that has stopped, keeps the
+// epoch.) Two kinds of checks are no proof, since they can show a change with
+// a new epoch in every run, although nothing changes:
+//   - The checks of the instance's own endpoints: it drops them on every load
+//     (see newState), so their previous status is always UNKNOWN. They are
+//     known by name, as older versions do not set FederatedFrom.
+//   - Prometheus alerts: an instance that does not group them (see
+//     mergeFiringAlerts) updates a check several times per run.
+func (cs checkState) provenChange(name string) (transition, bool) {
+	proven := cs.merged && cs.changed() &&
+		!strings.HasPrefix(name, federatedEndpointPrefix) && !strings.HasPrefix(name, "Prometheus")
+	return cs.lastChange(), proven
+}
+
+// steps returns the states that the check name went through since prev, as
+// far as they are known, oldest first and ending with cs, and what to compare
+// the first one with. Usually there is only cs. But a federated instance can
+// run a check several times between two polls. A change that it has not
+// reported before (see provenChange) proves that the check had the change's
+// old status after prev, unless that is prev's status. This also finds a check
+// that is back in prev's status. A report repeats the last one if it has the
+// same epoch as before, the check's entry in state.json before the run, if
+// found. This also works without a handled change (e.g. in a file from an
+// older version, or after a takeover). After an outage of the endpoint there
+// is no such entry, but the handled change is still known.
+//
+// An old status of UNKNOWN proves less: the instance may have had none (e.g.
+// it lost its state). It only replaces prev's status if the check would look
+// unchanged otherwise, and is no step.
+func (prev handledStatus) steps(name string, cs, before checkState, found bool) (handledStatus, []checkState) {
+	change, proven := cs.provenChange(name)
+	if !proven {
+		return prev, []checkState{cs}
+	}
+	repeated := change == prev.Change || (found && before.Epoch == cs.Epoch)
+	prev.Change = change
+	switch {
+	case repeated || change.From == prev.Status:
+	case change.From != nagiosUnknown:
+		return prev, []checkState{{
+			Status: change.From, Hidden: cs.PrevHidden, Epoch: cs.Epoch,
+			Output: "(at some time before this; known only as the previous status in the report of the instance)",
+		}, cs}
+	case cs.Status == prev.Status:
+		prev.Status, prev.Hidden = nagiosUnknown, false
+	}
+	return prev, []checkState{cs}
+}
+
 // lastHandled returns the status to compare the check name, which ended the
-// run as cs, with. A check that is not in Handled is new. It may have changed
-// within the run or on the federated instance; otherwise it comes from
-// UNKNOWN, like any new check, so that a CRITICAL is mailed. (Two critical
-// alerts of one name leave PrevStatus CRITICAL.)
+// run as cs, with. A check that is not in Handled is new. It comes from its
+// previous status if that differs, which is UNKNOWN unless a federated
+// instance has reported another one. Otherwise it comes from UNKNOWN, so that
+// a federated check that is CRITICAL when it is first seen is mailed.
 func (ns notifyState) lastHandled(name string, cs checkState) handledStatus {
 	if prev, ok := ns.Handled[name]; ok {
 		return prev
@@ -174,24 +240,28 @@ func (ns *notifyState) updateUnowned(s, owned state) {
 	}
 }
 
-// recordPending adds the transitions to be mailed (see handledStatus.next) of
-// the checks in owned (see ownedBy) to Pending, updates Handled and saves
-// both. If that fails, unsaved holds the checks whose transitions would be
+// recordPending adds the transitions to be mailed (see handledStatus.steps and
+// next) of the checks in owned (see ownedBy) to Pending, updates Handled and
+// saves both. If that fails, unsaved holds the checks whose transitions would be
 // lost. They are mailed at once (see gateNotification), and state.json keeps
 // their old state (see holdBack).
 func (ns *notifyState) recordPending(owned state, conf config) error {
 	recorded := make(map[string]bool)
 	for name, cs := range owned.checks {
-		prev := ns.lastHandled(name, cs)
-		next, news := prev.next(name, cs, conf)
-		ns.Handled[name] = next
-		if news {
-			ns.Pending[name] = append(ns.Pending[name], pendingChange{
-				transition: transition{From: prev.Status, To: cs.Status, Epoch: cs.Epoch},
-				Output:     cs.Output,
-			})
-			recorded[name] = true
+		before, found := owned.previous[name]
+		prev, steps := ns.lastHandled(name, cs).steps(name, cs, before, found)
+		for _, step := range steps {
+			next, news := prev.next(name, step, conf)
+			if news {
+				ns.Pending[name] = append(ns.Pending[name], pendingChange{
+					transition: transition{From: prev.Status, To: step.Status, Epoch: step.Epoch},
+					Output:     step.Output,
+				})
+				recorded[name] = true
+			}
+			prev = next
 		}
+		ns.Handled[name] = prev
 	}
 	if err := ns.persist(); err != nil {
 		ns.unsaved = recorded
@@ -243,7 +313,7 @@ func hasImmediate(due map[string][]pendingChange, conf config) bool {
 // about s lists change (it leaves out stale checks that are not OK).
 func (s state) shownAsChanged(name string, change transition) bool {
 	cs, ok := s.checks[name]
-	return ok && change == transition{From: cs.PrevStatus, To: cs.Status, Epoch: cs.Epoch} &&
+	return ok && change == cs.lastChange() &&
 		(cs.Status == nagiosOk || cs.Epoch >= s.staleEpoch)
 }
 

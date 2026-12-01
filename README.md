@@ -190,7 +190,13 @@ Transitions into or out of CRITICAL are mailed right away; changes among OK, WAR
 }
 ```
 
-A transition is a difference between a check's status at the end of a run and its status at the end of the previous one. A check that changes within a run (e.g. a Prometheus alert that fires both as warning and as critical) or is missing while its federated instance is unreachable makes no transition by that. A check that is new, including an alert that fires again after it was resolved, starts as UNKNOWN, or with its own previous status if that differs. A federated check that fails and recovers between two runs is not noticed.
+A transition is a difference between a check's status in a run and its status in the previous one. A check that is missing while its federated instance is unreachable makes no transition by that. A check that is new, including an alert that fires again after it was resolved, starts as UNKNOWN, or with its own previous status if that differs.
+
+A federated instance can run a check several times between two runs of this one. Its report has the status of the check in its last two runs and the time of the last one. If it reports a change that it has not reported before, and the check had another status in between, that status counts too: a check that failed and recovered in between makes the transitions OK->CRITICAL and CRITICAL->OK, and one that recovered and failed again makes CRITICAL->OK and OK->CRITICAL. Only the time of the last one is known, so the mail says that the other one was earlier. Anything before the instance's last two runs remains unnoticed. A report that repeats the last change is not mailed again, whether the instance has stopped or the endpoint was unreachable in between. There are three limits:
+
+* A previous status of UNKNOWN can also mean that the instance had none. If a CRITICAL check comes with such a status and a new time, UNKNOWN->CRITICAL is mailed, but it does not count as having been UNKNOWN in between. So an instance that lost its state causes one more mail for a lasting CRITICAL.
+* If the federated instance is one of two peers, a role change there can repeat one change with a new time. It is then mailed once more.
+* The previous status is ignored for the checks of the instance's own federated endpoints and for its Prometheus alerts, as these can show the same change with a new time in every run. Their transitions are still found by comparing the status in two runs.
 
 A transition into or out of CRITICAL that is not mailed yet is pending. It is saved in `notify_state.json` in `StateDir`, together with the last status of each check, before `state.json` is saved and before any mail is tried. It is mailed by the first run after the interval, even if the check has recovered by then. It is cleared only once a mail was delivered, so after a failed delivery the next run tries again, with or without batching. With `SMTPDisable`, every mail counts as delivered, so pending transitions are cleared without being mailed. The mail lists the transitions that the report below them does not show, with their time and output, under "CRITICAL changes not mailed yet", because a check that has recovered is in no other section. Any other mail sent in the meantime (`-force`, `-renotify` or for an `Immediate` check) reports and clears all pending transitions that are due, too. `-force` ignores the interval, `-renotify` does not.
 
@@ -223,6 +229,15 @@ Prometheus alerts will be converted to Gogios checks with the naming convention 
 
 * `critical` severity → Gogios CRITICAL status
 * Any other severity → Gogios WARNING status
+
+Firing alerts with the same name (e.g. for several instances, or with a warning and a critical threshold) share one check, which has the worst status of them. The order in which Prometheus returns the alerts does not matter. With more than one alert, the output has the severity of the worst one, the number of firing alerts and up to 5 summaries, the worst first and each cut to 200 characters. The output of a single alert is not cut:
+
+```
+DiskFull [critical]: /var is full on a.example.org
+DiskFull [critical]: 7 firing: [critical] /var is full on a.example.org; [warning] / fills up on b.example.org; [warning] /home fills up on b.example.org; [warning] /usr fills up on c.example.org; [warning] /var fills up on c.example.org; and 2 more
+```
+
+An alert that starts or resolves without changing the worst status makes no transition. When the last critical alert resolves while a warning keeps firing, that is a change from CRITICAL to WARNING, and is mailed like any other change out of CRITICAL.
 
 #### Watchdog Alert
 

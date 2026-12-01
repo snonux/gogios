@@ -224,40 +224,35 @@ func TestEveryTransitionMailedOnce(t *testing.T) {
 	n.wantNoRepeat()
 }
 
-// An alert that fires with two severities changes its status within every
-// run. While it lasts that is no new transition; after it was resolved, it is.
-func TestMixedSeverityAlertMailedOnce(t *testing.T) {
+// While the Prometheus API is unreachable, an alert shows its last change in
+// every run. That is no new transition. When it fires again after it was
+// resolved, it is.
+func TestFrozenAlertMailedOnce(t *testing.T) {
 	n := newTestNode(t, map[string]check{"Check A": {}})
 	prom := n.withPrometheus()
 	for _, when := range []string{"first", "after it was resolved"} {
 		n.age(pastWindow)
-		prom.fire("warning", "critical")
+		prom.fire("critical")
 		n.run()
-		n.wantOneMail(when, "->CRITICAL: Prometheus: Disk: Disk [critical]: s")
+		n.wantOneMail(when, "UNKNOWN->CRITICAL: Prometheus: Disk: Disk [critical]: s")
+		prom.body.Store("unreachable")
+		n.age(pastWindow)
+		n.run()
+		mail := n.wantOneMail(when+", unreachable", "OK->CRITICAL: Prometheus: Watchdog:")
+		pending, _, _ := strings.Cut(mail, "This is the recent Gogios report!")
+		if strings.Contains(pending, "Prometheus: Disk") {
+			t.Errorf("the frozen alert is pending again:\n%s", mail)
+		}
 		for range 2 {
 			nextSecond()
-			n.run()
 			n.age(pastWindow)
 			n.run()
-			n.wantMails(when+", still firing", 0)
+			n.wantMails(when+", still unreachable", 0)
 		}
 		prom.fire()
 		n.run()
-		n.wantMails(when+", resolved", 0)
+		n.wantOneMail(when+", resolved", "CRITICAL->OK: Prometheus: Watchdog:")
 	}
-}
-
-// Two critical alerts of one name leave PrevStatus CRITICAL, but the check is
-// new, so it is mailed.
-func TestSameNameCriticalAlertsMailed(t *testing.T) {
-	n := newTestNode(t, map[string]check{"Check A": {}})
-	prom := n.withPrometheus()
-	n.age(pastWindow)
-	prom.fire("critical", "critical")
-	n.run()
-	n.wantOneMail("two critical alerts", "UNKNOWN->CRITICAL: Prometheus: Disk: Disk [critical]: s")
-	nextSecond()
-	n.wantNoRepeat()
 }
 
 // The check of an unreachable federated endpoint is not in the config, so
@@ -354,53 +349,53 @@ func TestGoneCheckIsNewAgain(t *testing.T) {
 }
 
 // A status that was muted stays muted after the unmute, also when the alert
-// changes its status within every run: neither the lasting CRITICAL nor
-// leaving it is news. Check A shows that other changes are mailed.
+// shows its last change again because the Prometheus API is unreachable:
+// neither the lasting CRITICAL nor leaving it is news. Check A shows that
+// other changes are mailed.
 func TestUnmuteIsNoTransition(t *testing.T) {
-	for _, severities := range [][]string{{"warning", "critical"}, {"critical", "critical"}} {
-		t.Run(strings.Join(severities, "+"), func(t *testing.T) {
-			marker := filepath.Join(t.TempDir(), "maintenance")
-			n := newTestNode(t, map[string]check{"Check A": {}})
-			n.conf.PrometheusOnlyIfNotExists = marker
-			prom := n.withPrometheus()
-			n.age(pastWindow)
-			setMarker(t, marker, true)
-			prom.fire(severities...)
-			n.run()
-			setMarker(t, marker, false)
-			for range 2 {
-				nextSecond()
-				n.run()
-				n.wantMails("unmuted, still CRITICAL", 0)
-			}
-			prom.fire("warning")
-			n.run()
-			n.wantMails("left the muted CRITICAL", 0)
-
-			n.set("Check A", nagiosCritical)
-			n.run()
-			n.wantOneMail("a real change", change("Check A", nagiosOk, nagiosCritical))
-			prom.fire("critical")
-			n.age(pastWindow)
-			n.run()
-			n.wantOneMail("CRITICAL again, not muted", "WARNING->CRITICAL: Prometheus: Disk")
-		})
-	}
-}
-
-// A CRITICAL that is older than the mute is not muted by it, also when the
-// alert changes its status within every run: leaving it is mailed.
-func TestMixedSeverityOlderThanMute(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "maintenance")
 	n := newTestNode(t, map[string]check{"Check A": {}})
 	n.conf.PrometheusOnlyIfNotExists = marker
 	prom := n.withPrometheus()
 	n.age(pastWindow)
-	prom.fire("warning", "critical")
+	setMarker(t, marker, true)
+	prom.fire("critical")
 	n.run()
-	n.wantOneMail("before the mute", "->CRITICAL: Prometheus: Disk")
+	prom.body.Store("unreachable")
+	n.run()
+	setMarker(t, marker, false)
+	for range 2 {
+		nextSecond()
+		n.run()
+		n.wantMails("unmuted, still CRITICAL", 0)
+	}
+	prom.fire("warning")
+	n.run()
+	n.wantMails("left the muted CRITICAL", 0)
+
+	n.set("Check A", nagiosCritical)
+	n.run()
+	n.wantOneMail("a real change", change("Check A", nagiosOk, nagiosCritical))
+	prom.fire("critical")
+	n.age(pastWindow)
+	n.run()
+	n.wantOneMail("CRITICAL again, not muted", "WARNING->CRITICAL: Prometheus: Disk")
+}
+
+// A CRITICAL that is older than the mute is not muted by it, also when the
+// alert shows its last change again during the mute: leaving it is mailed.
+func TestFrozenAlertOlderThanMute(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "maintenance")
+	n := newTestNode(t, map[string]check{"Check A": {}})
+	n.conf.PrometheusOnlyIfNotExists = marker
+	prom := n.withPrometheus()
+	n.age(pastWindow)
+	prom.fire("critical")
+	n.run()
+	n.wantOneMail("before the mute", "UNKNOWN->CRITICAL: Prometheus: Disk")
 	n.age(pastWindow)
 	setMarker(t, marker, true)
+	prom.body.Store("unreachable")
 	n.run()
 	n.wantMails("muted", 0)
 	setMarker(t, marker, false)
@@ -411,15 +406,18 @@ func TestMixedSeverityOlderThanMute(t *testing.T) {
 
 // After an upgrade, notify_state.json has no handled statuses yet. The ones
 // in state.json take their place: a lasting CRITICAL is not mailed again,
-// even if its check changes within every run or is dropped by newState, and
-// a transition in the first run is mailed.
+// even if its check shows its last change again (the Prometheus API is
+// unreachable) or is dropped by newState, and a transition in the first run
+// is mailed.
 func TestUpgradeStartsFromState(t *testing.T) {
 	n := newTestNode(t, map[string]check{"Check A": {}, "Check Old": {}})
 	prom := n.withPrometheus()
-	prom.fire("warning", "critical")
+	prom.fire("critical")
 	remote := newTestResponse(t)
 	n.conf.Federated = []string{remote.url}
 	n.set("Check Old", nagiosCritical)
+	n.run()
+	prom.body.Store("unreachable")
 	n.run()
 	old := fmt.Sprintf(`{"LastNotifyEpoch":%d,"CheckStates":{"Check A":0}}`, time.Now().Add(-pastWindow).Unix())
 	if err := os.WriteFile(filepath.Join(n.dir, notifyStateFile), []byte(old), 0o644); err != nil {
