@@ -9,6 +9,17 @@ import (
 	"time"
 )
 
+// federationDown reports whether a federated endpoint could not be merged in
+// this run. Checks missing from s may be those of its instance then.
+func (s state) federationDown() bool {
+	for _, cs := range s.checks {
+		if cs.federated() && cs.Status != nagiosOk {
+			return true
+		}
+	}
+	return false
+}
+
 // Query all federated endpoints and merge states
 func mergeFederated(ctx context.Context, state state, conf config) state {
 	critical := func(cs checkResult, err error) {

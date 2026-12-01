@@ -17,9 +17,10 @@ const (
 	// lockStaleMargin is added to the longest healthy run (Timeout +
 	// runGrace) before a held lock counts as stuck.
 	lockStaleMargin = 5 * time.Minute
-	// lockAlertInterval rate-limits the stuck-lock mail, which every
-	// skipped run (each cron interval) would otherwise send.
-	lockAlertInterval = time.Hour
+	// alertInterval rate-limits the stuck-lock mail, which every skipped
+	// run (each cron interval) would otherwise send, and the mails about
+	// the notification state (see notifyFault).
+	alertInterval = time.Hour
 	// lockAlertStamp is the file in StateDir whose mtime records the last
 	// stuck-lock mail.
 	lockAlertStamp = "lockalert.stamp"
@@ -38,7 +39,7 @@ func startWatchdog(limit time.Duration, onExpire func()) (stop func()) {
 // another run is just busy, and skipping is right. When the lock has been
 // held for longer than staleAfter, the holder is stuck and this node is not
 // monitoring anything: that is reported on stderr (the returned error), and
-// by mail through send at most once per lockAlertInterval.
+// by mail through send at most once per alertInterval.
 func handleLockedRun(conf config, now time.Time, staleAfter time.Duration, send func(subject, body string) error) error {
 	pid, since, err := runLockHolder(conf.StateDir)
 	if err != nil {
@@ -53,34 +54,35 @@ func handleLockedRun(conf config, now time.Time, staleAfter time.Duration, send 
 
 	stuck := fmt.Errorf("run lock in %s held by PID %d since %s (%v > %v): every run is skipped, %s is not monitoring",
 		conf.StateDir, pid, since.Format(time.RFC3339), held, staleAfter, conf.hostname)
-	if lockAlertDue(conf.StateDir, now) {
+	if alertDue(conf.StateDir, lockAlertStamp, now) {
 		subject := fmt.Sprintf("GOGIOS: runs on %s stuck behind the run lock", conf.hostname)
 		body := stuck.Error() + "\n\nKill the stuck process (or remove it) to resume monitoring.\n"
 		if err := send(subject, body); err != nil {
 			log.Println("error: stuck-lock mail:", err)
 		} else {
-			markLockAlert(conf.StateDir, now)
+			markAlert(conf.StateDir, lockAlertStamp, now)
 		}
 	}
 	return stuck
 }
 
-// lockAlertDue reports whether the last stuck-lock mail is older than
-// lockAlertInterval (or there was none).
-func lockAlertDue(stateDir string, now time.Time) bool {
-	info, err := os.Stat(filepath.Join(stateDir, lockAlertStamp))
-	return err != nil || now.Sub(info.ModTime()) >= lockAlertInterval
+// alertDue reports whether the last mail recorded by the file stamp in
+// stateDir is older than alertInterval (or there was none).
+func alertDue(stateDir, stamp string, now time.Time) bool {
+	info, err := os.Stat(filepath.Join(stateDir, stamp))
+	return err != nil || now.Sub(info.ModTime()) >= alertInterval
 }
 
-// markLockAlert records now as the time of the last stuck-lock mail.
-func markLockAlert(stateDir string, now time.Time) {
-	path := filepath.Join(stateDir, lockAlertStamp)
+// markAlert records now as the time of the last mail in the mtime of the file
+// stamp in stateDir.
+func markAlert(stateDir, stamp string, now time.Time) {
+	path := filepath.Join(stateDir, stamp)
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
-		log.Println("warning: stuck-lock stamp:", err)
+		log.Printf("warning: %s: %v", stamp, err)
 		return
 	}
 	if err := os.Chtimes(path, now, now); err != nil {
-		log.Println("warning: stuck-lock stamp:", err)
+		log.Printf("warning: %s: %v", stamp, err)
 	}
 }
 
@@ -93,6 +95,7 @@ func removeStaleTemps(conf config) {
 		filepath.Join(conf.StateDir, "state.json"),
 		filepath.Join(conf.StateDir, "report.txt"),
 		filepath.Join(conf.StateDir, notifyStateFile),
+		filepath.Join(conf.StateDir, notifySubstituteFile),
 	}
 	if conf.HTMLStatusFile != "" {
 		targets = append(targets, conf.HTMLStatusFile, jsonReportPath(conf.HTMLStatusFile))

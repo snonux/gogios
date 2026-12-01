@@ -36,42 +36,49 @@ func TestNotifyAndPublishOwnership(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
-			hostname := activeHost
-			if tt.passive {
-				hostname = passiveHost
-			}
-			conf := config{
-				hostname:       hostname,
-				SMTPDisable:    true,
-				StateDir:       dir,
-				HTMLStatusFile: filepath.Join(dir, "index.html"),
-			}
-			s := state{stateFile: filepath.Join(dir, "state.json"), staleEpoch: now - 3600, checks: tt.checks}
-			ns, err := newNotifyState(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			// Like runElected. This saves notify_state.json as well, so only
-			// the time recorded in it tells whether a mail was sent.
-			if err := ns.recordPending(s.ownedBy(hostname, tt.passive), conf); err != nil {
-				t.Fatal(err)
-			}
-			notifyAndPublish(s, conf, peerDecision{Active: !tt.passive}, ns, false, false)
-
-			after, err := newNotifyState(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mailed := after.LastNotifyEpoch != 0; mailed != tt.wantMail {
-				t.Errorf("mailed = %v, want %v", mailed, tt.wantMail)
-			}
-			for _, report := range []string{"report.txt", "index.html", "index.json"} {
-				if _, err := os.Stat(filepath.Join(dir, report)); err != nil {
-					t.Errorf("%s not published: %v", report, err)
-				}
-			}
+			testOwnership(t, tt.passive, tt.checks, tt.wantMail)
 		})
+	}
+}
+
+// testOwnership is one case of TestNotifyAndPublishOwnership.
+func testOwnership(t *testing.T, passive bool, checks map[string]checkState, wantMail bool) {
+	t.Helper()
+	now := time.Now().Unix()
+	dir := t.TempDir()
+	hostname := activeHost
+	if passive {
+		hostname = passiveHost
+	}
+	conf := config{
+		hostname:       hostname,
+		SMTPDisable:    true,
+		StateDir:       dir,
+		HTMLStatusFile: filepath.Join(dir, "index.html"),
+	}
+	s := state{stateFile: filepath.Join(dir, "state.json"), staleEpoch: now - 3600, checks: checks}
+	ns, err := newNotifyState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Like runElected. This saves notify_state.json as well, so only
+	// the time recorded in it tells whether a mail was sent.
+	if err := ns.recordPending(s.ownedBy(hostname, passive), conf); err != nil {
+		t.Fatal(err)
+	}
+	notifyAndPublish(s, conf, peerDecision{Active: !passive}, ns, false, false)
+
+	after, err := newNotifyState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mailed := after.LastNotifyEpoch != 0; mailed != wantMail {
+		t.Errorf("mailed = %v, want %v", mailed, wantMail)
+	}
+	for _, report := range []string{"report.txt", "index.html", "index.json"} {
+		if _, err := os.Stat(filepath.Join(dir, report)); err != nil {
+			t.Errorf("%s not published: %v", report, err)
+		}
 	}
 }

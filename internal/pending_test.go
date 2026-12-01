@@ -109,13 +109,23 @@ func (n *testNode) recordMail(ago time.Duration) {
 	n.age(ago)
 }
 
-// age lets d pass since the last mail.
+// age lets d pass since the last mail, as recorded in notify_state.json and
+// its substitute, whichever of them can be read.
 func (n *testNode) age(d time.Duration) {
 	n.t.Helper()
-	ns := n.notifyState()
-	ns.LastNotifyEpoch -= int64(d / time.Second)
-	if err := ns.persist(); err != nil {
-		n.t.Fatal(err)
+	for _, name := range []string{notifyStateFile, notifySubstituteFile} {
+		data, err := os.ReadFile(n.path(name))
+		if err != nil {
+			continue
+		}
+		fields := make(map[string]json.RawMessage)
+		n.must(json.Unmarshal(data, &fields))
+		var last int64
+		n.must(json.Unmarshal(fields["LastNotifyEpoch"], &last))
+		fields["LastNotifyEpoch"] = fmt.Appendf(nil, "%d", last-int64(d/time.Second))
+		data, err = json.Marshal(fields)
+		n.must(err)
+		n.must(os.WriteFile(n.path(name), data, 0o644))
 	}
 }
 
@@ -156,14 +166,21 @@ func (n *testNode) wantNoRepeat() {
 }
 
 // hasCriticalChange reports whether the last run brought a transition that
-// recordPending makes pending (when it was not recorded before).
+// recordPending makes pending, if the previous status was handled.
 func (s state) hasCriticalChange(conf config) bool {
 	for name, cs := range s.checks {
-		if cs.criticalChange() && !isMutedChange(name, cs, conf) {
+		prev := handledStatus{Status: cs.PrevStatus, Hidden: cs.PrevHidden}
+		if _, news := prev.next(name, cs, conf); news {
 			return true
 		}
 	}
 	return false
+}
+
+// newNotifyState reads notify_state.json in stateDir without the handling of
+// broken files in loadNotifyState.
+func newNotifyState(stateDir string) (notifyState, error) {
+	return readNotifyState(filepath.Join(stateDir, notifyStateFile))
 }
 
 // testMTA accepts any number of mails, or hangs up on every client while
@@ -531,40 +548,36 @@ func TestPendingPassiveNode(t *testing.T) {
 	n.wantMails("after the mail", 0)
 }
 
-// A node that turns passive keeps the pending change of a shared check
-// without mailing it, not even with -force and not even when it mails (and
-// clears) its Local checks, and mails it once it is active again.
-func TestPendingSurvivesRoleChange(t *testing.T) {
-	n := newTestNode(t, map[string]check{"Check Local": {Local: true}, "Check Shared": {Immediate: true}})
-	n.smtp.down.Store(true)
+// A node that turns passive stays responsible for the transitions it recorded
+// while it was active, of shared checks as well as of its Local ones. It mails
+// them while it is passive, and not again after that.
+func TestPendingMailedWhilePassive(t *testing.T) {
+	n := newTestNode(t, map[string]check{"Check Local": {Local: true}, "Check Shared": {}})
 	n.set("Check Shared", nagiosCritical)
 	n.set("Check Local", nagiosCritical)
 	n.run()
-	n.smtp.down.Store(false)
-	n.age(pastWindow)
-
-	shared := change("Check Shared", nagiosOk, nagiosCritical)
 	passive := func() peerDecision {
 		return passiveDecision(map[string]checkState{"Check Shared": {Epoch: time.Now().Unix()}})
 	}
 	n.runAs(passive(), false, false)
-	mail := n.wantOneMail("passive", change("Check Local", nagiosOk, nagiosCritical))
+	n.wantMails("passive, inside the window", 0)
+
 	n.age(pastWindow)
 	n.runAs(passive(), false, false)
-	n.wantMails("passive, nothing new of its own", 0)
+	shared, local := change("Check Shared", nagiosOk, nagiosCritical), change("Check Local", nagiosOk, nagiosCritical)
+	n.wantOneMail("passive, after the window", shared, local)
+	n.age(pastWindow)
+	n.runAs(passive(), false, false)
+	n.wantMails("passive, nothing new", 0)
 	n.runAs(passive(), false, true)
-	for _, mail := range append(n.wantMails("passive with -force", 1), mail) {
-		if strings.Contains(mail, shared) {
-			t.Errorf("the passive node mailed a shared check:\n%s", mail)
-		}
+	if mail := n.wantMails("passive with -force", 1)[0]; strings.Contains(mail, shared) || strings.Contains(mail, local) {
+		t.Errorf("a mailed change is in the mail again:\n%s", mail)
 	}
 
 	n.set("Check Shared", nagiosOk)
+	n.age(pastWindow)
 	n.run()
-	mail = n.wantOneMail("active again", shared)
-	if strings.Contains(mail, "->CRITICAL: Check Local") {
-		t.Errorf("the Local change is mailed twice:\n%s", mail)
-	}
+	n.wantMails("active again", 0)
 	n.wantNoRepeat()
 }
 

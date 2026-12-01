@@ -58,19 +58,6 @@ func isCheckSuppressed(name string, conf config) bool {
 	return false
 }
 
-// isMutedChange reports whether the last transition of the check name, cs is
-// not news because of a mute: it entered a status that is suppressed right
-// now (OK checks are never suppressed), or it left a status that was hidden
-// by a mute (PrevHidden). Nobody was told about the latter, so its "recovery"
-// would only mail every morning after an overnight f3s shutdown. Entering
-// CRITICAL from a hidden status still counts.
-func isMutedChange(name string, cs checkState, conf config) bool {
-	if cs.PrevHidden && cs.Status != nagiosCritical {
-		return true
-	}
-	return cs.Status != nagiosOk && isCheckSuppressed(name, conf)
-}
-
 // markHidden sets Hidden on every check whose non-OK status began while a
 // suppression marker hid it: the status changed (or is new) during the mute,
 // or it is unchanged since such a start (PrevHidden and not changed). The

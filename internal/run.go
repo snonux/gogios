@@ -88,25 +88,27 @@ func runElected(ctx context.Context, conf config, decision peerDecision, renotif
 
 	// Load notification state for batching (tracks when last email was sent,
 	// what the check states were at that time and what is still to be mailed)
-	notifyStateData, err := newNotifyState(conf.StateDir)
-	if err != nil {
-		log.Println("warning: failed to load notification state:", err)
-	}
+	notifyStateData, faults := loadNotifyState(conf)
 
 	state = collect(ctx, state, conf, decision)
 	state.markHidden(conf)
 
-	// Save the new transitions before the state: once the state is saved, no
-	// later run sees them again, so a run that dies in between, or while
-	// mailing, would lose them.
-	if err := notifyStateData.recordPending(state.ownedBy(conf.hostname, !decision.Active), conf); err != nil {
-		notifyError(conf, fmt.Errorf("save pending notifications: %w", err))
+	// Save the new transitions before the state, so that state.json never
+	// shows a status whose transition could still be lost. Those that could
+	// not be saved are held back in it.
+	owned := state.ownedBy(conf.hostname, !decision.Active)
+	notifyStateData.updateUnowned(state, owned)
+	if err := notifyStateData.recordPending(owned, conf); err != nil {
+		faults = append(faults, notifyFault{
+			err: fmt.Errorf("save notification state %s: %w", notifyStateFile, err), stamp: notifySaveStamp,
+		})
 	}
-	if err := state.persist(); err != nil {
+	if err := state.holdBack(notifyStateData.unsaved).persist(); err != nil {
 		notifyError(conf, err)
 	}
 
 	notifyAndPublish(state, conf, decision, notifyStateData, renotify, force)
+	mailNotifyFaults(conf, faults)
 }
 
 // notifyAndPublish mails the report when a pending change is due (see
@@ -118,15 +120,16 @@ func notifyAndPublish(state state, conf config, decision peerDecision, ns notify
 	passive := !decision.Active
 	subject, body := state.report(conf.StatusPageURL, conf, passive, decision.Reason)
 	owned := state.ownedBy(conf.hostname, passive)
-	due, kept := ns.splitPending(state, passive, conf)
+	due, kept := ns.splitPending(state, conf)
 	doNotify := len(due) > 0 || owned.notifyTrigger(renotify, force, conf)
 	doNotify = gateNotification(doNotify, force, conf, ns, owned, due)
 
 	if doNotify {
-		// A failed mail leaves the due changes pending for the next run. It
-		// still publishes the reports below: a report left stale would make
-		// the peer take this node for dead.
-		if err := notify(conf, subject, earlierChanges(due, state)+body); err != nil {
+		// A failed mail leaves the due changes pending for the next run (or,
+		// if they are unsaved, to be found again by it). It still publishes
+		// the reports below: a report left stale would make the peer take
+		// this node for dead.
+		if err := notify(conf, subject, unlistedChanges(due, state)+body); err != nil {
 			log.Println("error:", err)
 		} else {
 			// The mail reported the due changes. Clear them and record the
@@ -179,10 +182,12 @@ func collectPassive(ctx context.Context, state state, conf config, peer peerSnap
 // gateNotification applies notification batching to the notify decision.
 // state holds the checks this node notifies for (see ownedBy), due the
 // pending changes the mail would report (see splitPending). Within
-// MinNotifyIntervalS of the last mail, only -force and an Immediate check that
-// went CRITICAL get through. After it, due changes always do; only a mail
-// without any (-renotify) needs a difference from the last mailed snapshot. A
-// check that went CRITICAL and recovered since then shows no such difference.
+// MinNotifyIntervalS of the last mail, only -force, an Immediate check that
+// went CRITICAL and changes that could not be saved (nothing remembers them
+// once the check has changed back) get through. After it, due changes always
+// do; only a mail without any (-renotify) needs a difference from the last
+// mailed snapshot. A check that went CRITICAL and recovered since then shows
+// no such difference.
 func gateNotification(doNotify, force bool, conf config, ns notifyState, state state,
 	due map[string][]pendingChange,
 ) bool {
@@ -191,6 +196,10 @@ func gateNotification(doNotify, force bool, conf config, ns notifyState, state s
 	}
 	if hasImmediate(due, conf) {
 		log.Println("Minimum notification interval bypassed: an Immediate check went CRITICAL")
+		return true
+	}
+	if len(ns.unsaved) > 0 {
+		log.Println("Minimum notification interval bypassed: a transition could not be saved")
 		return true
 	}
 	if !ns.intervalElapsed(conf.MinNotifyIntervalS) {

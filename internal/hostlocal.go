@@ -11,8 +11,9 @@ import (
 // load, swap, ...), so only that node can run them. With peer failover the
 // passive node still runs its host-local checks and notifies for them; the
 // active node merges the peer's host-local results from the peer's JSON
-// report, so both reports list the host checks of both nodes. Each check is
-// notified only by the node that ran it (see ownedBy).
+// report, so both reports list the host checks of both nodes. New
+// transitions of a check are notified only by the node that ran it (see
+// ownedBy).
 
 // localOnly returns conf reduced to its host-local checks, which is what a
 // passive node runs.
@@ -157,9 +158,11 @@ func unknownPeerLocal(cs checkState, why string) checkState {
 	return cs
 }
 
-// ownedBy returns the checks this node notifies for. The active node owns
-// everything except a peer's host-local checks; a passive node owns only its
-// own host-local checks (the active peer notifies for the rest).
+// ownedBy returns the checks this node notifies for: it records and mails
+// their new transitions. The active node owns everything except a peer's
+// host-local checks; a passive node owns only its own host-local checks (the
+// active peer notifies for the rest). A passive node also still mails the
+// transitions it recorded while it was active (see splitPending).
 func (s state) ownedBy(hostname string, passive bool) state {
 	owned := state{stateFile: s.stateFile, staleEpoch: s.staleEpoch, checks: make(map[string]checkState)}
 	for name, cs := range s.checks {

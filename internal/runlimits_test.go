@@ -74,7 +74,7 @@ func TestHandleLockedRun(t *testing.T) {
 	}
 }
 
-// The stuck-lock mail goes out at most once per lockAlertInterval; a failed
+// The stuck-lock mail goes out at most once per alertInterval; a failed
 // mail is retried by the next skipped run.
 func TestHandleLockedRunRateLimitsMail(t *testing.T) {
 	dir := t.TempDir()
@@ -173,10 +173,11 @@ func TestRemoveStaleTemps(t *testing.T) {
 		filepath.Join(dir, "state.json.123.tmp"),
 		filepath.Join(dir, "report.txt.9.tmp"),
 		filepath.Join(dir, notifyStateFile+".1.tmp"),
+		filepath.Join(dir, notifySubstituteFile+".1.tmp"),
 		html + ".77.tmp",
 		filepath.Join(dir, "www", "index.json.5.tmp"),
 	}
-	kept := []string{filepath.Join(dir, "other.1.tmp"), filepath.Join(dir, "state.json")}
+	kept := []string{filepath.Join(dir, "other.1.tmp"), filepath.Join(dir, notifyStateFile+".corrupt.1"), filepath.Join(dir, "state.json")}
 	for _, f := range append(stale, kept...) {
 		if err := os.WriteFile(f, nil, 0o644); err != nil {
 			t.Fatal(err)

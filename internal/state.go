@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -17,9 +18,9 @@ type checkState struct {
 	Output        string `json:"Output,omitempty"`
 	FederatedFrom string `json:"FederatedFrom,omitempty"`
 	// Host is the node that ran a host-local check (check.Local); empty for
-	// every other check. A node notifies only for checks it owns (see
-	// state.ownedBy), so a peer's host-local checks are shown but never
-	// mailed twice.
+	// every other check. A node records transitions only of checks it owns
+	// (see state.ownedBy), so a peer's host-local checks are shown but
+	// never mailed twice.
 	Host string `json:"Host,omitempty"`
 	// Hidden is set while the current non-OK status is, or was when it
 	// began, hidden by a suppression marker (OnlyIfNotExists or
@@ -37,19 +38,13 @@ func (cs checkState) changed() bool {
 	return cs.Status != cs.PrevStatus
 }
 
-// criticalChange reports whether the check transitioned into or out of
-// CRITICAL in its last run. Only these transitions are mailed on their own
-// (see recordPending, also for the muted ones that are not); transitions
-// among OK, WARNING and UNKNOWN still show up in the "status changed"
-// section, but wait for the daily renotify cron job.
-func (cs checkState) criticalChange() bool {
-	return cs.changed() && (cs.Status == nagiosCritical || cs.PrevStatus == nagiosCritical)
-}
-
 type state struct {
 	stateFile  string
 	checks     map[string]checkState
 	staleEpoch int64
+	// previous holds all checks of the state file as they were loaded,
+	// including the obsolete ones that newState drops from checks.
+	previous map[string]checkState
 }
 
 func newState(conf config) (state, error) {
@@ -78,6 +73,7 @@ func newState(conf config) (state, error) {
 	if err := json.Unmarshal(bytes, &s.checks); err != nil {
 		return s, err
 	}
+	s.previous = maps.Clone(s.checks)
 
 	var obsolete []string
 	for name, cs := range s.checks {
@@ -170,6 +166,21 @@ func (s state) persist() error {
 	return writeFileAtomic(s.stateFile, jsonData, 0o644)
 }
 
+// holdBack returns s with the checks in names as they were in the state file
+// before the run, so that persisting it does not advance past their
+// transitions. A check that was not in the file is left out.
+func (s state) holdBack(names map[string]bool) state {
+	s.checks = maps.Clone(s.checks)
+	for name := range names {
+		if cs, ok := s.previous[name]; ok {
+			s.checks[name] = cs
+		} else {
+			delete(s.checks, name)
+		}
+	}
+	return s
+}
+
 // report generates the notification email subject and body.
 // statusPageURL is included as a link to the HTML status page.
 // conf is used to determine which checks should be suppressed from the report.
@@ -230,8 +241,10 @@ func (s state) report(
 
 // notifyTrigger decides whether -force or -renotify warrants a mail about s
 // (the checks this node owns, see ownedBy) before batching (gateNotification).
-// The other trigger is a CRITICAL transition that is not mailed yet; it can
-// be older than this run, so it comes from notifyState.splitPending.
+// The other trigger is a transition into or out of CRITICAL that is not mailed
+// yet; it can be older than this run, so it comes from notifyState.splitPending.
+// Transitions among OK, WARNING and UNKNOWN are no trigger. They still show up
+// in the "status changed" section, but wait for the daily renotify cron job.
 func (s state) notifyTrigger(renotify, force bool, conf config) bool {
 	return force || (renotify && s.hasUnhandled(conf))
 }
