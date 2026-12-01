@@ -167,9 +167,32 @@ If you want to execute checks only when another check succeeded (status OK), use
 
 `Local` is an optional check configuration parameter. Set it to `true` for a check of the node Gogios runs on (disk, load, swap, ...). With peer failover (see below), a passive node still runs and notifies for its `Local` checks.
 
+`Immediate` is an optional check configuration parameter. Set it to `true` for a check whose failure must not wait for `MinNotifyIntervalS` (see below): its transition into CRITICAL is mailed at once. All its other transitions, including its recovery, wait like those of any other check. It does not override a mute (see `OnlyIfNotExists`).
+
 For remote checks, use the `check_nrpe` plugin. You also need to have the NRPE server set up correctly on the target host (out of scope for this document).
 
 The `state.json` file mentioned above keeps track of the monitoring state and check results between Gogios runs, enabling Gogios only to send email notifications when there are changes in the check status.
+
+### Notification batching (MinNotifyIntervalS)
+
+Transitions into or out of CRITICAL are mailed right away; changes among OK, WARNING and UNKNOWN never trigger a mail by themselves. `MinNotifyIntervalS` (default 0, off) sets a minimum interval in seconds between two mails:
+
+```json
+{
+  "MinNotifyIntervalS": 3600,
+  "Checks": {
+    "Check HTTPS www.example.org": {
+      "Plugin": "/usr/local/libexec/nagios/check_http",
+      "Args": ["-H", "www.example.org", "-S"],
+      "Immediate": true
+    }
+  }
+}
+```
+
+A transition into or out of CRITICAL that is not mailed yet is pending. It is saved in `notify_state.json` in `StateDir` before any mail is tried, and mailed by the first run after the interval, even if the check has recovered by then. It is cleared only once a mail was delivered, so after a failed delivery the next run tries again, with or without batching. The mail lists the transitions from before the current run, with their time and output, under "Earlier CRITICAL changes not mailed yet", because a check that has recovered is in no other section. Any other mail sent in the meantime (`-force`, `-renotify` or for an `Immediate` check) reports and clears all pending transitions that are due, too. `-force` ignores the interval, `-renotify` does not.
+
+A crash between the delivery of a mail and the saving of `notify_state.json` mails the same transitions again: a duplicate is better than a lost CRITICAL.
 
 ### Prometheus Integration
 
@@ -259,6 +282,8 @@ The file's modification time is checked against the max age, so even if you forg
 
 A non-OK status that began while a suppression file hid it stays marked as hidden (`hidden` in the JSON report) until the check's status changes, even after the file is removed. Leaving a hidden status (e.g. the Watchdog or an f3s HTTPS check recovering the morning after an overnight shutdown) is not mailed immediately, since nobody was told about the problem in the first place. Entering CRITICAL from a hidden status still is. A status that stays CRITICAL after the unmute is listed as unhandled and re-notified by the `-renotify` run. A status that was already there when the suppression file appeared is not marked hidden: its CRITICAL may have been mailed, so its recovery is mailed as well.
 
+A muted transition never becomes pending (see [Notification batching](#notification-batching-minnotifyintervals)) and bypasses nothing, not even for an `Immediate` check. A transition that was already pending when the suppression file appeared is not dropped, since it happened before the maintenance. It is held back while the check is suppressed, so it triggers no mail and is in no other mail, not even with `-force`, and is mailed after the unmute. As OK checks are never suppressed, a recovery during the mute ends this early: the pending transitions and the recovery are then mailed as usual. A check that is gone (e.g. a resolved Prometheus alert) stays held back until the unmute.
+
 ## Running Gogios
 
 Now it is time to give it a first run. On OpenBSD, do:
@@ -307,6 +332,8 @@ The standby is taken, in order, from:
 3. Week parity: even week secondary, odd week primary.
 
 A passive node mirrors the active peer's check state from the peer's JSON report into its own state and status pages, so both instances publish the same view (the peer's report as of its previous run, i.e. up to one cron interval behind), and a node that takes over starts from recent state. It runs only its host-local checks, marked `"Local": true` (disk, load, swap, ... of the node itself, which only that node can check), and mails only for those (plus everything with `-force`). The active node merges the peer's host-local results from the peer's report (`host` in the JSON report), so both reports list the host checks of both nodes; a check is notified only by the node that ran it. When the peer's report goes stale or cannot be fetched, its host-local checks turn UNKNOWN (they keep their last result in the output), and the active node's own `Gogios peer host checks` check reports it: CRITICAL, and mailed, for a stale report or when the report could not be fetched in two runs in a row (a single failure is UNKNOWN). Host-local check names must differ between the peers (e.g. `Check Disk <hostname>`), and they should not depend on non-local checks.
+
+Each node keeps its own pending transitions (see [Notification batching](#notification-batching-minnotifyintervals)); they are not exchanged between the peers. A node that turns passive still mails the pending transitions of its host-local checks. It keeps those of all other checks, without mailing them even with `-force`, and mails them once it is active again. Until then, the new active node reports such a check only while it is still not OK (e.g. with `-renotify`) and mails its next transitions.
 
 # But why?
 

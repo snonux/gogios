@@ -78,6 +78,9 @@ func sendMail(addr string, timeout time.Duration, from, to string, msg []byte) e
 }
 
 // smtpDeliver runs the SMTP dialogue of one mail on an established client.
+// Closing the data succeeds when the server has accepted the mail, so a QUIT
+// that fails after that is only logged: reported as a failed delivery, the
+// pending changes would be mailed again (see notifyAndPublish).
 func smtpDeliver(c *smtp.Client, host, from, to string, msg []byte) error {
 	if err := c.Hello("localhost"); err != nil {
 		return err
@@ -103,5 +106,8 @@ func smtpDeliver(c *smtp.Client, host, from, to string, msg []byte) error {
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	if err := c.Quit(); err != nil {
+		log.Println("warning: mail accepted, but SMTP QUIT failed:", err)
+	}
+	return nil
 }

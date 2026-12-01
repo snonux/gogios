@@ -82,6 +82,37 @@ func TestSendMail(t *testing.T) {
 	}
 }
 
+// The server has accepted the mail once it acknowledged the data. A QUIT that
+// fails after that is not a failed delivery: retrying would mail it twice.
+func TestSendMailFailedQuitIsDelivered(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		serveSMTP(quitDropper{conn}, make(chan string, 1))
+	}()
+	if err := sendMail(ln.Addr().String(), 5*time.Second, "from@example.org", "to@example.org", []byte("x\r\n")); err != nil {
+		t.Fatalf("mail accepted, QUIT failed: %v", err)
+	}
+}
+
+// quitDropper hangs up instead of answering QUIT.
+type quitDropper struct{ net.Conn }
+
+func (c quitDropper) Write(b []byte) (int, error) {
+	if strings.HasPrefix(string(b), "221") {
+		return 0, c.Close()
+	}
+	return c.Conn.Write(b)
+}
+
 // An MTA that accepts but never answers fails the mail after the timeout
 // instead of blocking the run (and its lock) forever.
 func TestSendMailSilentServerTimesOut(t *testing.T) {

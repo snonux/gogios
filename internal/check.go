@@ -27,6 +27,10 @@ type check struct {
 	// for its Local checks, and the active node shows them from the peer's
 	// report. Local checks should not depend on non-local ones.
 	Local bool `json:"Local,omitempty"`
+	// Immediate lets this check's transition into CRITICAL bypass
+	// MinNotifyIntervalS, for checks whose failure must not wait for the
+	// next batch. Every other transition of it (e.g. its recovery) waits.
+	Immediate bool `json:"Immediate,omitempty"`
 }
 
 type namedCheck struct {

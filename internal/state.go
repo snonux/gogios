@@ -37,6 +37,15 @@ func (cs checkState) changed() bool {
 	return cs.Status != cs.PrevStatus
 }
 
+// criticalChange reports whether the check transitioned into or out of
+// CRITICAL in its last run. Only these transitions are mailed on their own
+// (see recordPending, also for the muted ones that are not); transitions
+// among OK, WARNING and UNKNOWN still show up in the "status changed"
+// section, but wait for the daily renotify cron job.
+func (cs checkState) criticalChange() bool {
+	return cs.changed() && (cs.Status == nagiosCritical || cs.PrevStatus == nagiosCritical)
+}
+
 type state struct {
 	stateFile  string
 	checks     map[string]checkState
@@ -164,7 +173,7 @@ func (s state) persist() error {
 // report generates the notification email subject and body.
 // statusPageURL is included as a link to the HTML status page.
 // conf is used to determine which checks should be suppressed from the report.
-// Whether to send it is decided separately by notifyTrigger.
+// Whether to send it is decided separately (see notifyAndPublish).
 func (s state) report(
 	statusPageURL string,
 	conf config,
@@ -219,13 +228,12 @@ func (s state) report(
 	return subject, sb.String()
 }
 
-// notifyTrigger decides whether s (the checks this node owns, see ownedBy)
-// warrants a mail before batching (gateNotification). Only CRITICAL-involving
-// transitions page immediately. OK<->WARNING (and other non-critical) flips
-// still show up in the "status changed" section, but they wait for the daily
-// renotify cron job instead of firing an email right away.
+// notifyTrigger decides whether -force or -renotify warrants a mail about s
+// (the checks this node owns, see ownedBy) before batching (gateNotification).
+// The other trigger is a CRITICAL transition that is not mailed yet; it can
+// be older than this run, so it comes from notifyState.splitPending.
 func (s state) notifyTrigger(renotify, force bool, conf config) bool {
-	return force || s.hasCriticalChange(conf) || (renotify && s.hasUnhandled(conf))
+	return force || (renotify && s.hasUnhandled(conf))
 }
 
 // hasUnhandled reports whether any check is non-OK, neither stale nor
@@ -234,31 +242,6 @@ func (s state) hasUnhandled(conf config) bool {
 	return s.countBy(conf, func(cs checkState) bool {
 		return cs.Status != nagiosOk && cs.Epoch >= s.staleEpoch
 	}) > 0
-}
-
-// hasCriticalChange reports whether any check transitioned into or out of CRITICAL
-// status since the last run. This is the sole trigger for an immediate notification;
-// transitions among OK, WARNING, and UNKNOWN are deferred to the daily renotify job.
-// Leaving a status that was hidden by a mute (PrevHidden) is not news: nobody
-// was told about it, so its "recovery" would only mail every morning after an
-// overnight f3s shutdown. Entering CRITICAL from a hidden status still counts.
-func (s state) hasCriticalChange(conf config) bool {
-	for name, cs := range s.checks {
-		if !cs.changed() {
-			continue
-		}
-		if cs.Status != nagiosCritical && cs.PrevStatus != nagiosCritical {
-			continue
-		}
-		if cs.PrevHidden && cs.Status != nagiosCritical {
-			continue // recovery from a muted status nobody was told about
-		}
-		if cs.Status != nagiosOk && isCheckSuppressed(name, conf) {
-			continue // skip suppressed checks (OK checks are never suppressed)
-		}
-		return true
-	}
-	return false
 }
 
 func (s state) reportChanged(sb *strings.Builder, conf config) (changed bool) {

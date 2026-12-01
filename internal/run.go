@@ -61,24 +61,11 @@ func Run(ctx context.Context, opts RunOptions) error {
 	return nil
 }
 
-// runLocked is one run under the run lock. Only collecting honours ctx: persisting, mailing
-// and publishing the results must happen even when the checks used up the
-// run's time, and they are bounded on their own (smtpTimeout, local I/O).
+// runLocked is one run under the run lock: it elects the checker and runs in
+// the role this node got (see runElected).
 func runLocked(ctx context.Context, conf config, renotify, force bool) {
 	if err := conf.sanityCheck(); err != nil {
 		notifyError(conf, err)
-	}
-
-	state, err := newState(conf)
-	if err != nil {
-		notifyError(conf, err)
-	}
-
-	// Load notification state for batching (tracks when last email was sent
-	// and what the check states were at that time)
-	notifyStateData, err := newNotifyState(conf.StateDir)
-	if err != nil {
-		log.Println("warning: failed to load notification state:", err)
 	}
 
 	decision := peerDecision{Active: true}
@@ -86,9 +73,35 @@ func runLocked(ctx context.Context, conf config, renotify, force bool) {
 		decision = peerActive(ctx, conf)
 		log.Println(decision.Reason)
 	}
+	runElected(ctx, conf, decision, renotify, force)
+}
+
+// runElected is the part of a run after the election. Only collecting
+// honours ctx: persisting, mailing and publishing the results must happen
+// even when the checks used up the run's time, and they are bounded on their
+// own (smtpTimeout, local I/O).
+func runElected(ctx context.Context, conf config, decision peerDecision, renotify, force bool) {
+	state, err := newState(conf)
+	if err != nil {
+		notifyError(conf, err)
+	}
+
+	// Load notification state for batching (tracks when last email was sent,
+	// what the check states were at that time and what is still to be mailed)
+	notifyStateData, err := newNotifyState(conf.StateDir)
+	if err != nil {
+		log.Println("warning: failed to load notification state:", err)
+	}
+
 	state = collect(ctx, state, conf, decision)
 	state.markHidden(conf)
 
+	// Save the new transitions before the state: once the state is saved, no
+	// later run sees them again, so a run that dies in between, or while
+	// mailing, would lose them.
+	if err := notifyStateData.recordPending(state.ownedBy(conf.hostname, !decision.Active), conf); err != nil {
+		notifyError(conf, fmt.Errorf("save pending notifications: %w", err))
+	}
 	if err := state.persist(); err != nil {
 		notifyError(conf, err)
 	}
@@ -96,24 +109,32 @@ func runLocked(ctx context.Context, conf config, renotify, force bool) {
 	notifyAndPublish(state, conf, decision, notifyStateData, renotify, force)
 }
 
-// notifyAndPublish mails the report when the checks this node owns warrant
-// it (see ownedBy, notifyTrigger, gateNotification) and publishes the text,
-// HTML and JSON reports of the full state.
+// notifyAndPublish mails the report when a pending change is due (see
+// recordPending, splitPending) or the checks this node owns warrant it (see
+// ownedBy, notifyTrigger), unless batching holds the mail back (see
+// gateNotification). It then publishes the text, HTML and JSON reports of the
+// full state.
 func notifyAndPublish(state state, conf config, decision peerDecision, ns notifyState, renotify, force bool) {
 	passive := !decision.Active
 	subject, body := state.report(conf.StatusPageURL, conf, passive, decision.Reason)
 	owned := state.ownedBy(conf.hostname, passive)
-	doNotify := owned.notifyTrigger(renotify, force, conf)
-	doNotify = gateNotification(doNotify, force, conf, ns, owned)
+	due, kept := ns.splitPending(state, passive, conf)
+	doNotify := len(due) > 0 || owned.notifyTrigger(renotify, force, conf)
+	doNotify = gateNotification(doNotify, force, conf, ns, owned, due)
 
 	if doNotify {
-		// A failed mail still publishes the reports below: a report left
-		// stale would make the peer take this node for dead.
-		if err := notify(conf, subject, body); err != nil {
+		// A failed mail leaves the due changes pending for the next run. It
+		// still publishes the reports below: a report left stale would make
+		// the peer take this node for dead.
+		if err := notify(conf, subject, earlierChanges(due, state)+body); err != nil {
 			log.Println("error:", err)
-		} else if err := ns.recordNotification(owned); err != nil {
-			// Record notification timestamp and state snapshot for batching
-			log.Println("warning: failed to save notification state:", err)
+		} else {
+			// The mail reported the due changes. Clear them and record the
+			// notification timestamp and state snapshot for batching.
+			ns.Pending = kept
+			if err := ns.recordNotification(owned); err != nil {
+				log.Println("warning: failed to save notification state:", err)
+			}
 		}
 	}
 
@@ -156,24 +177,31 @@ func collectPassive(ctx context.Context, state state, conf config, peer peerSnap
 }
 
 // gateNotification applies notification batching to the notify decision.
-// state holds the checks this node notifies for (see ownedBy).
-func gateNotification(doNotify, force bool, conf config, ns notifyState, state state) bool {
-	// Apply notification batching when MinNotifyIntervalS is configured.
-	// Force flag bypasses batching to allow immediate notifications when needed.
-	if doNotify && conf.MinNotifyIntervalS > 0 && !force {
-		if ns.intervalElapsed(conf.MinNotifyIntervalS) {
-			// Interval has elapsed - only notify if state changed since last notification
-			if !ns.hasChanges(state) {
-				doNotify = false
-				log.Println("Notification suppressed: interval elapsed but no state changes since last notification")
-			}
-		} else {
-			// Interval has not elapsed - suppress notification
-			doNotify = false
-			log.Println("Notification suppressed: minimum interval not elapsed")
-		}
+// state holds the checks this node notifies for (see ownedBy), due the
+// pending changes the mail would report (see splitPending). Within
+// MinNotifyIntervalS of the last mail, only -force and an Immediate check that
+// went CRITICAL get through. After it, due changes always do; only a mail
+// without any (-renotify) needs a difference from the last mailed snapshot. A
+// check that went CRITICAL and recovered since then shows no such difference.
+func gateNotification(doNotify, force bool, conf config, ns notifyState, state state,
+	due map[string][]pendingChange,
+) bool {
+	if !doNotify || force || conf.MinNotifyIntervalS <= 0 {
+		return doNotify
 	}
-	return doNotify
+	if hasImmediate(due, conf) {
+		log.Println("Minimum notification interval bypassed: an Immediate check went CRITICAL")
+		return true
+	}
+	if !ns.intervalElapsed(conf.MinNotifyIntervalS) {
+		log.Println("Notification suppressed: minimum interval not elapsed")
+		return false
+	}
+	if len(due) == 0 && !ns.hasChanges(state) {
+		log.Println("Notification suppressed: interval elapsed but no state changes since last notification")
+		return false
+	}
+	return true
 }
 
 // publishReports writes the text, HTML and JSON reports. They always update,

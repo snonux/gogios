@@ -36,10 +36,12 @@ type config struct {
 	StaleThreshold   int      `json:"StaleThreshold,omitempty"`
 	Federated        []string `json:"Federated,omitempty"` // TODO: Document this option
 	// MinNotifyIntervalS is the minimum interval in seconds between email notifications.
-	// When set > 0, Gogios batches notifications and only sends an email when:
-	// 1. The interval has elapsed since the last notification, AND
-	// 2. There's been a state change since the last notification.
-	// Set to 0 (default) for immediate notifications on every state change.
+	// When set > 0, Gogios batches notifications: a transition into or out of CRITICAL
+	// within the interval stays pending and is mailed by the first run after it, even
+	// if the check has recovered by then (see notifyState.Pending). A -renotify mail
+	// also needs a state change since the last notification. -force and checks marked
+	// Immediate (for their transition into CRITICAL) bypass the interval.
+	// Set to 0 (default) to mail every such transition immediately.
 	MinNotifyIntervalS            int      `json:"MinNotifyIntervalS,omitempty"`
 	PrometheusHosts               []string `json:"PrometheusHosts,omitempty"`
 	PrometheusTimeoutS            int      `json:"PrometheusTimeoutS,omitempty"`
