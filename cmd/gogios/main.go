@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/snonux/gogios/internal"
+	"git.buetow.org/gogios/internal"
 )
 
 func main() {

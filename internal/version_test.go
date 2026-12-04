@@ -77,7 +77,7 @@ func TestVersionBumpedPastCodebergModuleCutover(t *testing.T) {
 	if !strings.HasPrefix(Version, "v") {
 		t.Fatalf("Version %q should start with 'v'", Version)
 	}
-	// v1.4.5 was the last release declaring module codeberg.org/snonux/gogios.
+	// v1.4.5 was the last release declaring module git.buetow.org/gogios.
 	if Version == "v1.4.5" {
 		t.Fatal("Version still at v1.4.5; cutover requires a bump (expected v1.4.6+)")
 	}
