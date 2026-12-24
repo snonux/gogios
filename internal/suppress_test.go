@@ -2,6 +2,7 @@ package internal
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -121,6 +122,37 @@ func TestIsCheckSuppressed_RegularCheck(t *testing.T) {
 	// Unknown check (not in config) should not be suppressed
 	if isCheckSuppressed("Unknown Check", conf) {
 		t.Error("Expected unknown check to not be suppressed")
+	}
+}
+
+// A configured check follows only its own marker, even if its name starts with
+// "Prometheus". Generated alerts follow only the global one.
+func TestIsCheckSuppressed_ConfiguredPrometheusName(t *testing.T) {
+	dir := t.TempDir()
+	local, global := filepath.Join(dir, "local"), filepath.Join(dir, "global")
+	conf := config{
+		PrometheusOnlyIfNotExists:     global,
+		PrometheusOnlyIfNotExistsMaxS: 3600,
+		Checks: map[string]check{
+			"Prometheus disk space": {OnlyIfNotExists: local, OnlyIfNotExistsMaxS: 3600},
+			"Prometheus no marker":  {},
+		},
+	}
+	mutedBy := map[string]string{
+		"Prometheus disk space": local,
+		"Prometheus no marker":  "",
+		"Prometheus: HighCPU":   global,
+		prometheusWatchdogCheck: global,
+		prometheusConnCheck:     global,
+	}
+	for _, marker := range []string{local, global} {
+		setMarker(t, marker, true)
+		for name, by := range mutedBy {
+			if got, want := isCheckSuppressed(name, conf), marker == by; got != want {
+				t.Errorf("%s with only the %s marker: suppressed = %v, want %v", name, filepath.Base(marker), got, want)
+			}
+		}
+		setMarker(t, marker, false)
 	}
 }
 

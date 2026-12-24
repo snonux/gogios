@@ -23,11 +23,14 @@ func isSuppressed(filePath string, maxAgeS int) bool {
 }
 
 // isCheckSuppressed determines if a check should be suppressed from email reports.
-// For Prometheus checks (name starts with "Prometheus"): uses PrometheusOnlyIfNotExists config.
-// For regular checks: uses per-check OnlyIfNotExists config if set.
+// For configured checks: uses per-check OnlyIfNotExists config if set, whatever the name.
+// For generated Prometheus alerts (not configured, name starts with "Prometheus", also
+// federated ones): uses PrometheusOnlyIfNotExists config.
 func isCheckSuppressed(name string, conf config) bool {
-	// Check if this is a Prometheus alert (name starts with "Prometheus")
-	if strings.HasPrefix(name, "Prometheus") {
+	// The config decides before the name does: a configured plugin check may
+	// be called e.g. "Prometheus disk space" without being a generated alert.
+	chk, configured := conf.Checks[name]
+	if !configured && strings.HasPrefix(name, "Prometheus") {
 		if isSuppressed(conf.PrometheusOnlyIfNotExists, conf.PrometheusOnlyIfNotExistsMaxS) {
 			log.Printf("Suppressing %s: file %s exists and is recent", name, conf.PrometheusOnlyIfNotExists)
 			return true
@@ -35,9 +38,7 @@ func isCheckSuppressed(name string, conf config) bool {
 		return false
 	}
 
-	// For regular checks, look up the check config
-	chk, ok := conf.Checks[name]
-	if !ok {
+	if !configured {
 		return false // check not found in config (e.g., federated)
 	}
 
