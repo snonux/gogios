@@ -32,6 +32,20 @@ func (d dependency) notOk(name string) {
 	close(d.nokMap[name])
 }
 
+// settle tells the checks depending on name whether they may run, given its
+// fresh or reused status. DependsOn promises to run them only after a status
+// of OK (see README), so any other status fails them. That includes UNKNOWN,
+// the status of a check that was itself skipped for a failed dependency: when
+// that result is reused (RunInterval), its own dependencies are not consulted
+// again, so its status has to pass the failure down the chain.
+func (d dependency) settle(name string, status nagiosCode) {
+	if status == nagiosOk {
+		d.ok(name)
+	} else {
+		d.notOk(name)
+	}
+}
+
 // Wait for all dependant checks to be executed!
 func (d dependency) wait(ctx context.Context, dependencies []string) error {
 	for _, dep := range dependencies {

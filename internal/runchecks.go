@@ -68,8 +68,8 @@ func runChecks(ctx context.Context, state state, conf config) state {
 
 // reuseCheckResult returns the previous result of check when its RunInterval
 // has not elapsed yet. It settles the check's dependency as runCheck would
-// (CRITICAL is not OK, anything else OK), so checks depending on a skipped
-// one do not wait for it until the run times out.
+// (see dependency.settle), so checks depending on a skipped one do not wait
+// for it until the run times out.
 func reuseCheckResult(check namedCheck, previous map[string]checkState, deps dependency) (checkResult, bool) {
 	last, ok := previous[check.name]
 	if !ok {
@@ -82,11 +82,7 @@ func reuseCheckResult(check namedCheck, previous map[string]checkState, deps dep
 
 	log.Printf("Skipping %s: interval not yet reached (%v (%v) <= %v)", check.name,
 		int(age.Seconds()), age, check.RunInterval)
-	if last.Status == nagiosCritical {
-		deps.notOk(check.name)
-	} else {
-		deps.ok(check.name)
-	}
+	deps.settle(check.name, last.Status)
 	return checkResult{
 		name:          check.name,
 		output:        last.Output,
@@ -128,11 +124,7 @@ func runCheck(ctx context.Context, limitCh chan struct{}, deps dependency,
 		result = runCheckOnce(ctx, limitCh, check, conf)
 	}
 
-	if result.status == nagiosCritical {
-		deps.notOk(check.name)
-	} else {
-		deps.ok(check.name)
-	}
+	deps.settle(check.name, result.status)
 	return result
 }
 

@@ -67,3 +67,48 @@ func TestRunChecksDependsOnSkipped(t *testing.T) {
 		t.Errorf("after crit = %v (%s), ctx err %v; want skipped as not OK without waiting for the timeout", cs.Status, cs.Output, ctx.Err())
 	}
 }
+
+// B is skipped as UNKNOWN because A failed, and the second run reuses that
+// result (RunInterval). C must not run then either: A is still CRITICAL.
+func TestRunChecksReusedSkipBlocksDependents(t *testing.T) {
+	conf := config{CheckConcurrency: 2, CheckTimeoutS: 5, Checks: map[string]check{
+		"A": {Plugin: "/bin/sh", Args: []string{"-c", "exit 2"}},
+		"B": {Plugin: "/bin/true", RunInterval: 3600, DependsOn: []string{"A"}},
+		"C": {Plugin: "/bin/true", DependsOn: []string{"B"}},
+	}}
+	s := state{checks: map[string]checkState{}}
+	for run := 1; run <= 2; run++ {
+		s = runChecks(context.Background(), s, conf)
+		a, b, c := s.checks["A"].Status, s.checks["B"].Status, s.checks["C"].Status
+		if a != nagiosCritical || b != nagiosUnknown || c != nagiosUnknown {
+			t.Errorf("run %d: A = %s, B = %s, C = %s; want CRITICAL, UNKNOWN, UNKNOWN", run, a.Str(), b.Str(), c.Str())
+		}
+	}
+}
+
+// DependsOn runs a check only when its dependency succeeded (status OK),
+// whether that status is fresh or reused.
+func TestRunChecksDependsOnNeedsOK(t *testing.T) {
+	for _, status := range []nagiosCode{nagiosOk, nagiosWarning, nagiosCritical, nagiosUnknown} {
+		t.Run(status.Str(), func(t *testing.T) {
+			conf := config{CheckConcurrency: 2, CheckTimeoutS: 5, Checks: map[string]check{
+				"fresh":        {Plugin: "/bin/sh", Args: []string{"-c", fmt.Sprintf("exit %d", status)}},
+				"reused":       {Plugin: "/bin/true", RunInterval: 3600},
+				"after fresh":  {Plugin: "/bin/true", DependsOn: []string{"fresh"}},
+				"after reused": {Plugin: "/bin/true", DependsOn: []string{"reused"}},
+			}}
+			s := state{checks: map[string]checkState{"reused": {Status: status, Epoch: time.Now().Unix()}}}
+			s = runChecks(context.Background(), s, conf)
+
+			want := nagiosUnknown
+			if status == nagiosOk {
+				want = nagiosOk
+			}
+			for _, name := range []string{"after fresh", "after reused"} {
+				if cs := s.checks[name]; cs.Status != want {
+					t.Errorf("%s = %s (%s), want %s", name, cs.Status.Str(), cs.Output, want.Str())
+				}
+			}
+		})
+	}
+}
